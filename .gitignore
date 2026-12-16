@@ -4,4 +4,5 @@ src/
 *.pkg.tar.zst
 __pycache__/
 *.pyc
-*.tar.gzbin/hyperclix-bin-*.tar.zst
+standard/*.tar.gz
+bin/hyperclix-bin-*.tar.zst
