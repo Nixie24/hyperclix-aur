@@ -1,0 +1,237 @@
+name: Update packages
+
+on:
+  schedule:
+    - cron: '21 7 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even when the upstream version is already packaged
+        type: boolean
+        default: false
+      dry_run:
+        description: Build and diff without releasing or opening a PR
+        type: boolean
+        default: false
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  UPSTREAM: ZeroFormStudio/HyperClix
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      proceed: ${{ steps.plan.outputs.proceed }}
+      version: ${{ steps.plan.outputs.version }}
+      rel: ${{ steps.plan.outputs.rel }}
+      tag: ${{ steps.plan.outputs.tag }}
+      branch: ${{ steps.plan.outputs.branch }}
+      asset: ${{ steps.plan.outputs.asset }}
+      html_url: ${{ steps.plan.outputs.html_url }}
+      release_exists: ${{ steps.plan.outputs.release_exists }}
+      asset_exists: ${{ steps.plan.outputs.asset_exists }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether an update is needed
+        id: plan
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          release=$(gh api "repos/$UPSTREAM/releases/latest")
+          tag=$(jq -r .tag_name <<<"$release")
+          version=${tag#v}
+          if [[ $tag != "v$version" || ! $version =~ ^[0-9][A-Za-z0-9._+]*$ ]]; then
+            echo "Unsupported upstream tag: $tag" >&2
+            exit 1
+          fi
+
+          html_url=$(jq -r .html_url <<<"$release")
+
+          current=$(sed -n 's/^pkgver=//p' standard/PKGBUILD)
+          if [[ $current == "$version" && ${FORCE:-false} != true ]]; then
+            echo "Already packaged: $version"
+            echo 'proceed=false' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          rel_standard=$(python3 scripts/rel.py --file standard/PKGBUILD --pkgver "$version")
+          rel_bin=$(python3 scripts/rel.py --file bin/PKGBUILD --pkgver "$version")
+          rel=$(( rel_standard > rel_bin ? rel_standard : rel_bin ))
+
+          # GitHub refuses to open a second PR for the same head branch, and a
+          # rerun would otherwise try to build a release that already exists.
+          branch="update/$tag-$rel"
+          if [[ -n $(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" \
+              --state open --json number --jq '.[].number') ]]; then
+            echo "Open PR already exists for $branch"
+            echo 'proceed=false' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          release_tag="v$version-$rel"
+          asset="hyperclix-bin-$version-$rel-x86_64.tar.zst"
+          release_exists=false
+          asset_exists=false
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            release_exists=true
+            if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" \
+                --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
+              asset_exists=true
+            fi
+          fi
+
+          {
+            echo 'proceed=true'
+            echo "version=$version"
+            echo "rel=$rel"
+            echo "tag=$release_tag"
+            echo "branch=$branch"
+            echo "asset=$asset"
+            echo "html_url=$html_url"
+            echo "release_exists=$release_exists"
+            echo "asset_exists=$asset_exists"
+          } >>"$GITHUB_OUTPUT"
+
+  update:
+    needs: check
+    if: needs.check.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream notes
+        run: |
+          set -euo pipefail
+          release=$(gh api "repos/$UPSTREAM/releases/latest")
+          tag=$(jq -r .tag_name <<<"$release")
+          if [[ $tag != "v${{ needs.check.outputs.version }}" ]]; then
+            echo "Upstream moved to $tag after the check; the next run picks it up" >&2
+            exit 1
+          fi
+          jq -r '.body // ""' <<<"$release" >"$RUNNER_TEMP/changelog.md"
+
+      - name: Build in Arch
+        run: |
+          set -euo pipefail
+          version='${{ needs.check.outputs.version }}'
+          rel='${{ needs.check.outputs.rel }}'
+          asset='${{ needs.check.outputs.asset }}'
+          mkdir -p out
+
+          curl -fsSL "https://github.com/$UPSTREAM/archive/refs/tags/v$version.tar.gz" \
+            -o "$RUNNER_TEMP/src.tar.gz"
+          standard_sha=$(sha256sum "$RUNNER_TEMP/src.tar.gz" | cut -d' ' -f1)
+
+          # A release left behind by an interrupted run already contains the
+          # payload; rebuild only what is missing.
+          bin_sha=
+          if [[ '${{ needs.check.outputs.asset_exists }}' == true ]]; then
+            gh release download '${{ needs.check.outputs.tag }}' \
+              --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$RUNNER_TEMP"
+            bin_sha=$(sha256sum "$RUNNER_TEMP/$asset" | cut -d' ' -f1)
+          fi
+
+          docker run --rm \
+            -v "$PWD:/repo" \
+            -v "$PWD/out:/out" \
+            archlinux/archlinux:base-devel \
+            /repo/scripts/ci-build.sh "$version" "$rel" "$standard_sha" "$bin_sha"
+
+      - name: Apply PKGBUILDs
+        run: |
+          set -euo pipefail
+          install -m644 out/standard/PKGBUILD standard/PKGBUILD
+          install -m644 out/standard/.SRCINFO standard/.SRCINFO
+          install -m644 out/bin/PKGBUILD bin/PKGBUILD
+          install -m644 out/bin/.SRCINFO bin/.SRCINFO
+          grep -qx "pkgver=${{ needs.check.outputs.version }}" standard/PKGBUILD
+          grep -qx "pkgrel=${{ needs.check.outputs.rel }}" standard/PKGBUILD
+          grep -qx "pkgver=${{ needs.check.outputs.version }}" bin/PKGBUILD
+          grep -qx "pkgrel=${{ needs.check.outputs.rel }}" bin/PKGBUILD
+          git diff --stat
+
+      - name: Publish release
+        if: inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          tag='${{ needs.check.outputs.tag }}'
+          asset='${{ needs.check.outputs.asset }}'
+          notes="$RUNNER_TEMP/notes.md"
+
+          {
+            echo "Prebuilt \`hyperclix-bin\` payload, compiled against current Arch libraries."
+            echo
+            echo "Upstream: ${{ needs.check.outputs.html_url }}"
+            echo
+            if [[ -s "$RUNNER_TEMP/changelog.md" ]]; then
+              cat "$RUNNER_TEMP/changelog.md"
+            else
+              echo "_Upstream provided no release notes._"
+            fi
+          } >"$notes"
+
+          if [[ '${{ needs.check.outputs.asset_exists }}' == true ]]; then
+            echo "Release $tag already carries $asset"
+          elif [[ '${{ needs.check.outputs.release_exists }}' == true ]]; then
+            gh release upload "$tag" "out/$asset" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "out/$asset" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$tag" \
+              --notes-file "$notes"
+          fi
+
+      - name: Open update PR
+        if: inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          branch='${{ needs.check.outputs.branch }}'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B "$branch"
+          git add standard bin
+          if git diff --cached --quiet; then
+            echo "PKGBUILDs already up to date"
+            exit 0
+          fi
+          git commit -m "hyperclix ${{ needs.check.outputs.version }}-${{ needs.check.outputs.rel }}"
+          git push --force origin "$branch"
+
+          body="$RUNNER_TEMP/pr.md"
+          {
+            echo "Upstream release: ${{ needs.check.outputs.html_url }}"
+            echo
+            echo "## Changelog"
+            echo
+            if [[ -s "$RUNNER_TEMP/changelog.md" ]]; then
+              cat "$RUNNER_TEMP/changelog.md"
+            else
+              echo "_Upstream provided no release notes._"
+            fi
+            echo
+            echo "Merging this PR publishes both packages to the AUR."
+          } >"$body"
+
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$branch" \
+            --title "hyperclix ${{ needs.check.outputs.version }}-${{ needs.check.outputs.rel }}" \
+            --body-file "$body"

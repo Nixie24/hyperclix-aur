@@ -1,0 +1,99 @@
+name: Publish to AUR
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'standard/**'
+      - 'bin/**'
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package to republish
+        type: choice
+        options: [standard, bin, both]
+        default: both
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      standard: ${{ steps.changes.outputs.standard }}
+      bin: ${{ steps.changes.outputs.bin }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Detect package changes
+        id: changes
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          set -euo pipefail
+          if [[ ${PACKAGE:-both} == both ]]; then
+            wanted_standard=true
+            wanted_bin=true
+          elif [[ $PACKAGE == standard ]]; then
+            wanted_standard=true
+            wanted_bin=false
+          else
+            wanted_standard=false
+            wanted_bin=true
+          fi
+
+          changed_standard=false
+          changed_bin=false
+          if git rev-parse -q --verify HEAD^ >/dev/null; then
+            base=$(git rev-parse HEAD^)
+            git diff --quiet "$base" HEAD -- standard || changed_standard=true
+            git diff --quiet "$base" HEAD -- bin || changed_bin=true
+          else
+            changed_standard=true
+            changed_bin=true
+          fi
+
+          if [[ $wanted_standard == true && $changed_standard == true ]]; then
+            echo 'standard=true' >>"$GITHUB_OUTPUT"
+          else
+            echo 'standard=false' >>"$GITHUB_OUTPUT"
+          fi
+          if [[ $wanted_bin == true && $changed_bin == true ]]; then
+            echo 'bin=true' >>"$GITHUB_OUTPUT"
+          else
+            echo 'bin=false' >>"$GITHUB_OUTPUT"
+          fi
+
+  standard:
+    needs: detect
+    if: needs.detect.outputs.standard == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        with:
+          pkgname: hyperclix
+          asset_dir: standard
+          commit_username: ${{ secrets.AUR_USERNAME }}
+          commit_email: ${{ secrets.AUR_EMAIL }}
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          ssh_keyscan_types: rsa,ecdsa,ed25519
+
+  bin:
+    needs: detect
+    if: needs.detect.outputs.bin == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        with:
+          pkgname: hyperclix-bin
+          asset_dir: bin
+          commit_username: ${{ secrets.AUR_USERNAME }}
+          commit_email: ${{ secrets.AUR_EMAIL }}
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          ssh_keyscan_types: rsa,ecdsa,ed25519
