@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Runs as root inside the archlinux container. Builds the source package from
-# the upstream archive, packs the installed tree for hyperclix-bin, and emits
+# Runs as root inside an Arch container. Builds the source package from the
+# upstream archive, packs the installed tree for hyperclix-bin, and emits
 # refreshed PKGBUILDs and .SRCINFO files.
 #
 # Usage: ci-build.sh <pkgver> <pkgrel> <source-sha256> [<bin-sha256>]
 # When bin-sha256 is given the package is not rebuilt; the existing release
 # asset is reused and only the PKGBUILDs are rewritten.
+# REPO_DIR and OUT_DIR override the default /repo and /out paths.
 set -euo pipefail
 
 version=$1
@@ -13,8 +14,8 @@ rel=$2
 standard_sha=$3
 bin_sha=${4:-}
 
-repo=/repo
-out=/out
+repo=${REPO_DIR:-/repo}
+out=${OUT_DIR:-/out}
 work=/work
 
 pacman -Syu --noconfirm

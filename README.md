@@ -31,8 +31,11 @@ state; the `update` job starts when that check reports work to do:
    with the upstream changelog in the body.
 
 Merging the PR triggers `publish.yml`, which pushes the changed directories to
-AUR via `KSXGitHub/github-actions-deploy-aur`. There is no approval gate beyond
-the PR review itself.
+AUR from an Arch container: it mirrors the directory into a fresh clone of the
+AUR repository, regenerates `.SRCINFO` with `makepkg --printsrcinfo`, and pushes
+only when the tree changed. Nothing is compiled there; `hyperclix-bin` points at
+the release tarball built by `update.yml`. There is no approval gate beyond the
+PR review itself.
 
 Re-running the workflow is safe: an existing release is reused (its tarball is
 downloaded and hashed instead of rebuilt), and an open PR for the same branch
@@ -88,7 +91,9 @@ Repository settings:
 
 ## Local checks
 
-`update.yml` needs Docker for the Arch build; these parts run anywhere:
+Every workflow job runs inside `archlinux/archlinux:base-devel`, so build and
+packaging steps always see current Arch repositories. These checks also run on a
+local Arch install:
 
 ```sh
 python3 scripts/rel.py --file standard/PKGBUILD --pkgver 0.2.0

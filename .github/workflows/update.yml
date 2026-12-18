@@ -25,6 +25,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    container: archlinux/archlinux:base-devel
     permissions:
       contents: read
       pull-requests: read
@@ -39,6 +40,11 @@ jobs:
       release_exists: ${{ steps.plan.outputs.release_exists }}
       asset_exists: ${{ steps.plan.outputs.asset_exists }}
     steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm git github-cli jq python
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -86,8 +92,9 @@ jobs:
           asset_exists=false
           if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             release_exists=true
-            if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" \
-                --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
+            asset_names=$(gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name')
+            if grep -Fxq "$asset" <<<"$asset_names"; then
               asset_exists=true
             fi
           fi
@@ -108,10 +115,16 @@ jobs:
     needs: check
     if: needs.check.outputs.proceed == 'true'
     runs-on: ubuntu-latest
+    container: archlinux/archlinux:base-devel
     permissions:
       contents: write
       pull-requests: write
     steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm git github-cli jq
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -125,34 +138,35 @@ jobs:
             echo "Upstream moved to $tag after the check; the next run picks it up" >&2
             exit 1
           fi
-          jq -r '.body // ""' <<<"$release" >"$RUNNER_TEMP/changelog.md"
+          mkdir -p /tmp/hyperclix-ci
+          jq -r '.body // ""' <<<"$release" >/tmp/hyperclix-ci/changelog.md
 
       - name: Build in Arch
+        env:
+          REPO_DIR: ${{ github.workspace }}
+          OUT_DIR: ${{ github.workspace }}/out
         run: |
           set -euo pipefail
           version='${{ needs.check.outputs.version }}'
           rel='${{ needs.check.outputs.rel }}'
           asset='${{ needs.check.outputs.asset }}'
-          mkdir -p out
+          tmp=/tmp/hyperclix-ci
+          mkdir -p "$OUT_DIR" "$tmp"
 
           curl -fsSL "https://github.com/$UPSTREAM/archive/refs/tags/v$version.tar.gz" \
-            -o "$RUNNER_TEMP/src.tar.gz"
-          standard_sha=$(sha256sum "$RUNNER_TEMP/src.tar.gz" | cut -d' ' -f1)
+            -o "$tmp/src.tar.gz"
+          standard_sha=$(sha256sum "$tmp/src.tar.gz" | cut -d' ' -f1)
 
           # A release left behind by an interrupted run already contains the
           # payload; rebuild only what is missing.
           bin_sha=
           if [[ '${{ needs.check.outputs.asset_exists }}' == true ]]; then
             gh release download '${{ needs.check.outputs.tag }}' \
-              --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$RUNNER_TEMP"
-            bin_sha=$(sha256sum "$RUNNER_TEMP/$asset" | cut -d' ' -f1)
+              --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$tmp"
+            bin_sha=$(sha256sum "$tmp/$asset" | cut -d' ' -f1)
           fi
 
-          docker run --rm \
-            -v "$PWD:/repo" \
-            -v "$PWD/out:/out" \
-            archlinux/archlinux:base-devel \
-            /repo/scripts/ci-build.sh "$version" "$rel" "$standard_sha" "$bin_sha"
+          bash "$REPO_DIR/scripts/ci-build.sh" "$version" "$rel" "$standard_sha" "$bin_sha"
 
       - name: Apply PKGBUILDs
         run: |
@@ -173,15 +187,15 @@ jobs:
           set -euo pipefail
           tag='${{ needs.check.outputs.tag }}'
           asset='${{ needs.check.outputs.asset }}'
-          notes="$RUNNER_TEMP/notes.md"
+          notes=/tmp/hyperclix-ci/notes.md
 
           {
             echo "Prebuilt \`hyperclix-bin\` payload, compiled against current Arch libraries."
             echo
             echo "Upstream: ${{ needs.check.outputs.html_url }}"
             echo
-            if [[ -s "$RUNNER_TEMP/changelog.md" ]]; then
-              cat "$RUNNER_TEMP/changelog.md"
+            if [[ -s /tmp/hyperclix-ci/changelog.md ]]; then
+              cat /tmp/hyperclix-ci/changelog.md
             else
               echo "_Upstream provided no release notes._"
             fi
@@ -214,14 +228,14 @@ jobs:
           git commit -m "hyperclix ${{ needs.check.outputs.version }}-${{ needs.check.outputs.rel }}"
           git push --force origin "$branch"
 
-          body="$RUNNER_TEMP/pr.md"
+          body=/tmp/hyperclix-ci/pr.md
           {
             echo "Upstream release: ${{ needs.check.outputs.html_url }}"
             echo
             echo "## Changelog"
             echo
-            if [[ -s "$RUNNER_TEMP/changelog.md" ]]; then
-              cat "$RUNNER_TEMP/changelog.md"
+            if [[ -s /tmp/hyperclix-ci/changelog.md ]]; then
+              cat /tmp/hyperclix-ci/changelog.md
             else
               echo "_Upstream provided no release notes._"
             fi

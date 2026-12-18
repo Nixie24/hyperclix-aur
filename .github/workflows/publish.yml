@@ -21,10 +21,16 @@ concurrency:
 jobs:
   detect:
     runs-on: ubuntu-latest
+    container: archlinux/archlinux:base-devel
     outputs:
       standard: ${{ steps.changes.outputs.standard }}
       bin: ${{ steps.changes.outputs.bin }}
     steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm git
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
@@ -72,28 +78,42 @@ jobs:
     needs: detect
     if: needs.detect.outputs.standard == 'true'
     runs-on: ubuntu-latest
+    container: archlinux/archlinux:base-devel
     steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm git openssh rsync
+
       - uses: actions/checkout@v7
-      - uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
-        with:
-          pkgname: hyperclix
-          asset_dir: standard
-          commit_username: ${{ secrets.AUR_USERNAME }}
-          commit_email: ${{ secrets.AUR_EMAIL }}
-          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          ssh_keyscan_types: rsa,ecdsa,ed25519
+
+      - name: Publish to AUR
+        env:
+          PKGNAME: hyperclix
+          ASSET_DIR: ${{ github.workspace }}/standard
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: bash "$GITHUB_WORKSPACE/scripts/aur-publish.sh"
 
   bin:
     needs: detect
     if: needs.detect.outputs.bin == 'true'
     runs-on: ubuntu-latest
+    container: archlinux/archlinux:base-devel
     steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm git openssh rsync
+
       - uses: actions/checkout@v7
-      - uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
-        with:
-          pkgname: hyperclix-bin
-          asset_dir: bin
-          commit_username: ${{ secrets.AUR_USERNAME }}
-          commit_email: ${{ secrets.AUR_EMAIL }}
-          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          ssh_keyscan_types: rsa,ecdsa,ed25519
+
+      - name: Publish to AUR
+        env:
+          PKGNAME: hyperclix-bin
+          ASSET_DIR: ${{ github.workspace }}/bin
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: bash "$GITHUB_WORKSPACE/scripts/aur-publish.sh"
