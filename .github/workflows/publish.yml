@@ -41,6 +41,7 @@ jobs:
           PACKAGE: ${{ inputs.package }}
         run: |
           set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
           if [[ ${PACKAGE:-both} == both ]]; then
             wanted_standard=true
             wanted_bin=true
@@ -90,11 +91,11 @@ jobs:
       - name: Publish to AUR
         env:
           PKGNAME: hyperclix
-          ASSET_DIR: ${{ github.workspace }}/standard
           AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
           AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-        run: bash "$GITHUB_WORKSPACE/scripts/aur-publish.sh"
+        run: |
+          ASSET_DIR="$GITHUB_WORKSPACE/standard" bash "$GITHUB_WORKSPACE/scripts/aur-publish.sh"
 
   bin:
     needs: detect
@@ -112,8 +113,8 @@ jobs:
       - name: Publish to AUR
         env:
           PKGNAME: hyperclix-bin
-          ASSET_DIR: ${{ github.workspace }}/bin
           AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
           AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-        run: bash "$GITHUB_WORKSPACE/scripts/aur-publish.sh"
+        run: |
+          ASSET_DIR="$GITHUB_WORKSPACE/bin" bash "$GITHUB_WORKSPACE/scripts/aur-publish.sh"

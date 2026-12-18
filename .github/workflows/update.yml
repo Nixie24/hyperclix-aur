@@ -142,16 +142,14 @@ jobs:
           jq -r '.body // ""' <<<"$release" >/tmp/hyperclix-ci/changelog.md
 
       - name: Build in Arch
-        env:
-          REPO_DIR: ${{ github.workspace }}
-          OUT_DIR: ${{ github.workspace }}/out
         run: |
           set -euo pipefail
           version='${{ needs.check.outputs.version }}'
           rel='${{ needs.check.outputs.rel }}'
           asset='${{ needs.check.outputs.asset }}'
           tmp=/tmp/hyperclix-ci
-          mkdir -p "$OUT_DIR" "$tmp"
+          out=$GITHUB_WORKSPACE/out
+          mkdir -p "$out" "$tmp"
 
           curl -fsSL "https://github.com/$UPSTREAM/archive/refs/tags/v$version.tar.gz" \
             -o "$tmp/src.tar.gz"
@@ -166,11 +164,13 @@ jobs:
             bin_sha=$(sha256sum "$tmp/$asset" | cut -d' ' -f1)
           fi
 
-          bash "$REPO_DIR/scripts/ci-build.sh" "$version" "$rel" "$standard_sha" "$bin_sha"
+          REPO_DIR="$GITHUB_WORKSPACE" OUT_DIR="$out" \
+            bash "$GITHUB_WORKSPACE/scripts/ci-build.sh" "$version" "$rel" "$standard_sha" "$bin_sha"
 
       - name: Apply PKGBUILDs
         run: |
           set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
           install -m644 out/standard/PKGBUILD standard/PKGBUILD
           install -m644 out/standard/.SRCINFO standard/.SRCINFO
           install -m644 out/bin/PKGBUILD bin/PKGBUILD
@@ -185,6 +185,7 @@ jobs:
         if: inputs.dry_run != true
         run: |
           set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
           tag='${{ needs.check.outputs.tag }}'
           asset='${{ needs.check.outputs.asset }}'
           notes=/tmp/hyperclix-ci/notes.md
@@ -216,6 +217,7 @@ jobs:
         if: inputs.dry_run != true
         run: |
           set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
           branch='${{ needs.check.outputs.branch }}'
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
