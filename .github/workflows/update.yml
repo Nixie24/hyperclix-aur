@@ -13,10 +13,6 @@ on:
         description: Build and diff without releasing or opening a PR
         type: boolean
         default: false
-      diagnose:
-        description: Print workspace paths and stop before the build
-        type: boolean
-        default: false
 
 concurrency:
   group: update
@@ -138,28 +134,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Diagnose workspace
-        if: inputs.diagnose == true
-        run: |
-          set +e
-          echo "pwd=$(pwd)"
-          echo "PWD=$PWD"
-          echo "GITHUB_WORKSPACE=$GITHUB_WORKSPACE"
-          echo '--- ls -a . ---'
-          ls -a .
-          echo '--- ls -a $GITHUB_WORKSPACE ---'
-          ls -a "$GITHUB_WORKSPACE"
-          echo '--- git here ---'
-          git rev-parse --show-toplevel
-          echo "rc=$?"
-          echo '--- git -C ---'
-          git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel
-          echo "rc=$?"
-          echo '--- git env ---'
-          env | grep -i '^GIT' || true
-          echo '--- stat ---'
-          stat -c '%U:%G %n' . .git "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.git"
-
       - name: Fetch upstream notes
         run: |
           set -euo pipefail
@@ -173,7 +147,6 @@ jobs:
           jq -r '.body // ""' <<<"$release" >/tmp/hyperclix-ci/changelog.md
 
       - name: Build in Arch
-        if: inputs.diagnose != true
         run: |
           set -euo pipefail
           version='${{ needs.check.outputs.version }}'
@@ -200,7 +173,6 @@ jobs:
             bash "$GITHUB_WORKSPACE/scripts/ci-build.sh" "$version" "$rel" "$standard_sha" "$bin_sha"
 
       - name: Apply PKGBUILDs
-        if: inputs.diagnose != true
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"

@@ -18,6 +18,13 @@ concurrency:
   group: publish
   cancel-in-progress: false
 
+env:
+  # The Arch container runs as root while /__w is a bind mount owned by the
+  # host runner uid, so git refuses the workspace as dubious ownership.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: safe.directory
+  GIT_CONFIG_VALUE_0: '*'
+
 jobs:
   detect:
     runs-on: ubuntu-latest
