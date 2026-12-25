@@ -9,26 +9,33 @@ into a source package and a prebuilt package.
 | `bin/` | `hyperclix-bin` | Downloads a tarball built by this repository's CI |
 
 Both packages install the same files, including the `ufw` application profile
-used by phone-initiated screen mirroring, so they conflict with each other.
+used by phone-initiated screen mirroring, and both `provides=('hyperclix')` and
+`conflicts=('hyperclix')`.
 
 ## Automation
 
-`update.yml` runs daily at 07:21 UTC and on demand. Its `check` job only reads
-state; the `update` job starts when that check reports work to do:
+`update.yml` runs daily at 07:21 UTC and on demand inside a single
+`archlinux/archlinux:base-devel` container. It has two steps:
 
-1. Resolve the latest upstream release and skip when `standard/PKGBUILD` already
-   carries that version (unless `force` is set).
-2. Compute `pkgrel` by scanning the history of each `PKGBUILD` for the newest
-   commit with the same `pkgver`; the new value is that `pkgrel + 1`, or `1` if
-   the version never appeared.
-3. Build both packages inside `archlinux/archlinux:base-devel`, so binaries link
-   against the Arch libraries currently in the repositories. The installed tree
-   of the source package is packed into
-   `hyperclix-bin-<pkgver>-<pkgrel>-x86_64.tar.zst` with pinned metadata.
-4. Publish that tarball as release `v<pkgver>-<pkgrel>`.
-5. Commit the refreshed `PKGBUILD` and `.SRCINFO` files on
-   `update/v<pkgver>-<pkgrel>` and open a PR titled `hyperclix <pkgver>-<pkgrel>`,
-   with the upstream changelog in the body.
+1. **Update PKGBUILDs and .SRCINFO** — runs `make update` and `make srcinfo`.
+   `make update` resolves the latest upstream release (skipping when
+   `standard/PKGBUILD` already carries that version, unless `force` is set),
+   computes `pkgrel` by scanning each `PKGBUILD`'s git history for the newest
+   commit with the same `pkgver` (`pkgrel + 1`, or `1` if the version never
+   appeared), refreshes `standard` checksums, and writes the upstream release
+   notes to `out/release-notes.md`. It stops without releasing only when the
+   PKGBUILDs are unchanged and a release already exists for the current
+   `v<pkgver>-<pkgrel>` tag. A missing release for the current tag (for example
+   after a maintainer manually bumps `pkgrel`) still proceeds to release.
+2. **Build, publish and open PR** — builds `standard` with `make build`, test
+   installs the package with `pacman -U`, runs `make check`, packs the installed
+   tree into `hyperclix-bin-<pkgver>-<pkgrel>-x86_64.tar.zst` with `make
+   bin-tar`, and uploads it as release `v<pkgver>-<pkgrel>`. If the tag already
+   exists, its asset is replaced (`--clobber`) and the release notes are
+   updated. Once the asset is public, `make sum PKGS=bin` refreshes the `bin`
+   checksum and `make srcinfo` updates `.SRCINFO`. It then commits the refreshed
+   files on `update/v<pkgver>-<pkgrel>` and opens or updates the PR titled
+   `hyperclix <pkgver>-<pkgrel>` with the upstream changelog in the body.
 
 Merging the PR triggers `publish.yml`, which pushes the changed directories to
 AUR from an Arch container: it mirrors the directory into a fresh clone of the
@@ -37,17 +44,17 @@ only when the tree changed. Nothing is compiled there; `hyperclix-bin` points at
 the release tarball built by `update.yml`. There is no approval gate beyond the
 PR review itself.
 
-Re-running the workflow is safe: an existing release is reused (its tarball is
-downloaded and hashed instead of rebuilt), and an open PR for the same branch
-stops the run.
+Each `v<pkgver>-<pkgrel>` maps to one release. The release step never changes
+`pkgrel`; that only changes through a new upstream version or a manual `rel`
+bump (`force` or editing the PKGBUILD). Re-running the workflow for the same
+tag overwrites that release's asset and notes instead of creating a new tag.
 
 ### Inputs
 
-`update.yml` takes two `workflow_dispatch` inputs:
+`update.yml` takes one `workflow_dispatch` input:
 
 - `force` — rebuild even when the upstream version is already packaged; bumps
   `pkgrel` past the last one used for that version.
-- `dry_run` — build and show the diff, but create no release and no PR.
 
 ## Setup
 
@@ -89,6 +96,30 @@ Repository settings:
   approve pull requests*, otherwise `gh pr create` fails.
 - Workflows use the default `GITHUB_TOKEN`; no personal token is needed.
 
+## Developer helper
+
+The root `Makefile` wraps the common maintenance steps. `PKGS` selects
+`standard`, `bin` or `all` and defaults to `all`:
+
+```sh
+make build [PKGS=standard|bin|all]   # makepkg -sf
+make install PKGS=standard|bin       # makepkg -si
+make sum [PKGS=standard|bin|all]     # updpkgsums
+make srcinfo                         # regenerate .SRCINFO
+make check [PKGS=standard|bin|all]   # shellcheck, shfmt, namcap
+make clean [YES=1]                   # trash git-ignored build artifacts
+make update [FORCE=1]                # bump from the latest upstream release
+make bin-tar                         # pack standard/pkg/hyperclix for hyperclix-bin
+make pre                             # shfmt, .SRCINFO, git add standard bin
+make commit [MSG="..."]              # commit staged package changes
+```
+
+`update` scans the git history of both PKGBUILDs to compute `pkgrel`, refreshes
+`standard` checksums via `updpkgsums`, and writes the upstream release notes to
+`out/release-notes.md`. Run `make srcinfo` after `make update`; the `bin`
+checksum is refreshed with `make sum PKGS=bin` once the matching release asset
+exists.
+
 ## Local checks
 
 Every workflow job runs inside `archlinux/archlinux:base-devel`, so build and
@@ -96,16 +127,17 @@ packaging steps always see current Arch repositories. These checks also run on a
 local Arch install:
 
 ```sh
-python3 scripts/rel.py --file standard/PKGBUILD --pkgver 0.2.0
-(cd standard && makepkg --printsrcinfo >/dev/null)
+make srcinfo
+make check
 (cd standard && makepkg --verifysource)
 ```
 
 Building locally on Arch:
 
 ```sh
-cd standard && makepkg -f
-cd ../bin && makepkg -f
+make build PKGS=standard
+make install PKGS=standard
+make build PKGS=bin
 ```
 
 `bin` downloads its tarball from the release, so it only builds after

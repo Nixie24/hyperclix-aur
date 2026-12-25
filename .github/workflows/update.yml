@@ -9,10 +9,6 @@ on:
         description: Rebuild even when the upstream version is already packaged
         type: boolean
         default: false
-      dry_run:
-        description: Build and diff without releasing or opening a PR
-        type: boolean
-        default: false
 
 concurrency:
   group: update
@@ -20,7 +16,6 @@ concurrency:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  UPSTREAM: ZeroFormStudio/HyperClix
   # The Arch container runs as root while /__w is a bind mount owned by the
   # host runner uid, so git refuses the workspace as dubious ownership.
   GIT_CONFIG_COUNT: 1
@@ -28,97 +23,7 @@ env:
   GIT_CONFIG_VALUE_0: '*'
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
-    container: archlinux/archlinux:base-devel
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      proceed: ${{ steps.plan.outputs.proceed }}
-      version: ${{ steps.plan.outputs.version }}
-      rel: ${{ steps.plan.outputs.rel }}
-      tag: ${{ steps.plan.outputs.tag }}
-      branch: ${{ steps.plan.outputs.branch }}
-      asset: ${{ steps.plan.outputs.asset }}
-      html_url: ${{ steps.plan.outputs.html_url }}
-      release_exists: ${{ steps.plan.outputs.release_exists }}
-      asset_exists: ${{ steps.plan.outputs.asset_exists }}
-    steps:
-      - name: Install tools
-        run: |
-          pacman -Syu --noconfirm
-          pacman -S --needed --noconfirm git github-cli jq python
-
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Decide whether an update is needed
-        id: plan
-        env:
-          FORCE: ${{ inputs.force }}
-        run: |
-          set -euo pipefail
-          release=$(gh api "repos/$UPSTREAM/releases/latest")
-          tag=$(jq -r .tag_name <<<"$release")
-          version=${tag#v}
-          if [[ $tag != "v$version" || ! $version =~ ^[0-9][A-Za-z0-9._+]*$ ]]; then
-            echo "Unsupported upstream tag: $tag" >&2
-            exit 1
-          fi
-
-          html_url=$(jq -r .html_url <<<"$release")
-
-          current=$(sed -n 's/^pkgver=//p' standard/PKGBUILD)
-          if [[ $current == "$version" && ${FORCE:-false} != true ]]; then
-            echo "Already packaged: $version"
-            echo 'proceed=false' >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          rel_standard=$(python3 scripts/rel.py --file standard/PKGBUILD --pkgver "$version")
-          rel_bin=$(python3 scripts/rel.py --file bin/PKGBUILD --pkgver "$version")
-          rel=$(( rel_standard > rel_bin ? rel_standard : rel_bin ))
-
-          # GitHub refuses to open a second PR for the same head branch, and a
-          # rerun would otherwise try to build a release that already exists.
-          branch="update/$tag-$rel"
-          if [[ -n $(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" \
-              --state open --json number --jq '.[].number') ]]; then
-            echo "Open PR already exists for $branch"
-            echo 'proceed=false' >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          release_tag="v$version-$rel"
-          asset="hyperclix-bin-$version-$rel-x86_64.tar.zst"
-          release_exists=false
-          asset_exists=false
-          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            release_exists=true
-            asset_names=$(gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" \
-              --json assets --jq '.assets[].name')
-            if grep -Fxq "$asset" <<<"$asset_names"; then
-              asset_exists=true
-            fi
-          fi
-
-          {
-            echo 'proceed=true'
-            echo "version=$version"
-            echo "rel=$rel"
-            echo "tag=$release_tag"
-            echo "branch=$branch"
-            echo "asset=$asset"
-            echo "html_url=$html_url"
-            echo "release_exists=$release_exists"
-            echo "asset_exists=$asset_exists"
-          } >>"$GITHUB_OUTPUT"
-
   update:
-    needs: check
-    if: needs.check.outputs.proceed == 'true'
     runs-on: ubuntu-latest
     container: archlinux/archlinux:base-devel
     permissions:
@@ -128,121 +33,125 @@ jobs:
       - name: Install tools
         run: |
           pacman -Syu --noconfirm
-          pacman -S --needed --noconfirm git github-cli jq
+          pacman -S --needed --noconfirm git github-cli jq pacman-contrib shellcheck shfmt namcap zstd
 
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Fetch upstream notes
+      - name: Update PKGBUILDs and .SRCINFO
+        id: update
+        env:
+          FORCE: ${{ inputs.force && '1' || '0' }}
         run: |
           set -euo pipefail
-          release=$(gh api "repos/$UPSTREAM/releases/latest")
-          tag=$(jq -r .tag_name <<<"$release")
-          if [[ $tag != "v${{ needs.check.outputs.version }}" ]]; then
-            echo "Upstream moved to $tag after the check; the next run picks it up" >&2
+          cd "$GITHUB_WORKSPACE"
+          id builder >/dev/null 2>&1 || useradd --create-home --shell /bin/bash builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- env HOME=/home/builder GH_TOKEN="$GH_TOKEN" \
+            make update FORCE="$FORCE"
+          runuser -u builder -- env HOME=/home/builder make srcinfo
+          version=$(sed -n 's/^pkgver=//p' standard/PKGBUILD)
+          rel=$(sed -n 's/^pkgrel=//p' standard/PKGBUILD)
+          tag="v$version-$rel"
+          if ! release_tags=$(gh release list --repo "$GITHUB_REPOSITORY" \
+            --limit 1000 --json tagName --jq '.[].tagName'); then
+            echo "failed to list releases" >&2
             exit 1
           fi
-          mkdir -p /tmp/hyperclix-ci
-          jq -r '.body // ""' <<<"$release" >/tmp/hyperclix-ci/changelog.md
-
-      - name: Build in Arch
-        run: |
-          set -euo pipefail
-          version='${{ needs.check.outputs.version }}'
-          rel='${{ needs.check.outputs.rel }}'
-          asset='${{ needs.check.outputs.asset }}'
-          tmp=/tmp/hyperclix-ci
-          out=$GITHUB_WORKSPACE/out
-          mkdir -p "$out" "$tmp"
-
-          curl -fsSL "https://github.com/$UPSTREAM/archive/refs/tags/v$version.tar.gz" \
-            -o "$tmp/src.tar.gz"
-          standard_sha=$(sha256sum "$tmp/src.tar.gz" | cut -d' ' -f1)
-
-          # A release left behind by an interrupted run already contains the
-          # payload; rebuild only what is missing.
-          bin_sha=
-          if [[ '${{ needs.check.outputs.asset_exists }}' == true ]]; then
-            gh release download '${{ needs.check.outputs.tag }}' \
-              --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$tmp"
-            bin_sha=$(sha256sum "$tmp/$asset" | cut -d' ' -f1)
+          release_exists=false
+          if grep -Fxq "$tag" <<<"$release_tags"; then
+            release_exists=true
           fi
+          if git diff --quiet -- standard bin && [ "$release_exists" = true ]; then
+            echo "PKGBUILDs and release $tag already up to date"
+            echo 'proceed=false' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo 'proceed=true'
+            echo "version=$version"
+            echo "rel=$rel"
+            echo "tag=$tag"
+            echo "release_exists=$release_exists"
+            echo "branch=update/$tag"
+            echo "asset=hyperclix-bin-$version-$rel-$(uname -m).tar.zst"
+          } >>"$GITHUB_OUTPUT"
 
-          REPO_DIR="$GITHUB_WORKSPACE" OUT_DIR="$out" \
-            bash "$GITHUB_WORKSPACE/scripts/ci-build.sh" "$version" "$rel" "$standard_sha" "$bin_sha"
-
-      - name: Apply PKGBUILDs
+      - name: Build, publish and open PR
+        if: steps.update.outputs.proceed == 'true'
+        env:
+          VERSION: ${{ steps.update.outputs.version }}
+          REL: ${{ steps.update.outputs.rel }}
+          TAG: ${{ steps.update.outputs.tag }}
+          RELEASE_EXISTS: ${{ steps.update.outputs.release_exists }}
+          BRANCH: ${{ steps.update.outputs.branch }}
+          ASSET: ${{ steps.update.outputs.asset }}
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
-          install -m644 out/standard/PKGBUILD standard/PKGBUILD
-          install -m644 out/standard/.SRCINFO standard/.SRCINFO
-          install -m644 out/bin/PKGBUILD bin/PKGBUILD
-          install -m644 out/bin/.SRCINFO bin/.SRCINFO
-          grep -qx "pkgver=${{ needs.check.outputs.version }}" standard/PKGBUILD
-          grep -qx "pkgrel=${{ needs.check.outputs.rel }}" standard/PKGBUILD
-          grep -qx "pkgver=${{ needs.check.outputs.version }}" bin/PKGBUILD
-          grep -qx "pkgrel=${{ needs.check.outputs.rel }}" bin/PKGBUILD
-          git diff --stat
+          chown -R builder:builder "$GITHUB_WORKSPACE"
 
-      - name: Publish release
-        if: inputs.dry_run != true
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          tag='${{ needs.check.outputs.tag }}'
-          asset='${{ needs.check.outputs.asset }}'
-          notes=/tmp/hyperclix-ci/notes.md
+          mapfile -t pkgdeps < <(
+            bash -c 'source ./standard/PKGBUILD; printf "%s\n" "${depends[@]}" "${makedepends[@]}"'
+          )
+          pacman -S --needed --noconfirm "${pkgdeps[@]}"
 
+          runuser -u builder -- env HOME=/home/builder make build PKGS=standard
+          pkgfile=$(ls standard/hyperclix-"$VERSION-$REL-$(uname -m)".pkg.tar.* | head -n 1)
+          pacman -U --noconfirm "$pkgfile"
+          runuser -u builder -- env HOME=/home/builder make check PKGS=standard
+          runuser -u builder -- env HOME=/home/builder make bin-tar
+
+          url=$(sed -n "s/^url='\(.*\)'$/\1/p" standard/PKGBUILD)
+          notes=out/release-notes.md
+          release_notes=out/release-body.md
           {
             echo "Prebuilt \`hyperclix-bin\` payload, compiled against current Arch libraries."
             echo
-            echo "Upstream: ${{ needs.check.outputs.html_url }}"
+            echo "Upstream: $url/releases/tag/v$VERSION"
             echo
-            if [[ -s /tmp/hyperclix-ci/changelog.md ]]; then
-              cat /tmp/hyperclix-ci/changelog.md
+            if [ -s "$notes" ]; then
+              cat "$notes"
             else
               echo "_Upstream provided no release notes._"
             fi
-          } >"$notes"
+          } >"$release_notes"
 
-          if [[ '${{ needs.check.outputs.asset_exists }}' == true ]]; then
-            echo "Release $tag already carries $asset"
-          elif [[ '${{ needs.check.outputs.release_exists }}' == true ]]; then
-            gh release upload "$tag" "out/$asset" --repo "$GITHUB_REPOSITORY"
+          if [ "$RELEASE_EXISTS" = true ]; then
+            gh release upload "$TAG" "out/$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" --notes-file "$release_notes"
           else
-            gh release create "$tag" "out/$asset" \
+            gh release create "$TAG" "out/$ASSET" \
               --repo "$GITHUB_REPOSITORY" \
-              --title "$tag" \
-              --notes-file "$notes"
+              --title "$TAG" \
+              --notes-file "$release_notes"
           fi
+          runuser -u builder -- env HOME=/home/builder make sum PKGS=bin
+          runuser -u builder -- env HOME=/home/builder make srcinfo
 
-      - name: Open update PR
-        if: inputs.dry_run != true
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          branch='${{ needs.check.outputs.branch }}'
+          git diff --stat
+
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git checkout -B "$branch"
-          git add standard bin
+          git checkout -B "$BRANCH"
+          git add -- standard bin
           if git diff --cached --quiet; then
             echo "PKGBUILDs already up to date"
             exit 0
           fi
-          git commit -m "hyperclix ${{ needs.check.outputs.version }}-${{ needs.check.outputs.rel }}"
-          git push --force origin "$branch"
+          git commit -m "hyperclix $VERSION-$REL"
+          git push --force origin "$BRANCH"
 
-          body=/tmp/hyperclix-ci/pr.md
+          body=out/pr-body.md
           {
-            echo "Upstream release: ${{ needs.check.outputs.html_url }}"
+            echo "Upstream release: $url/releases/tag/v$VERSION"
             echo
             echo "## Changelog"
             echo
-            if [[ -s /tmp/hyperclix-ci/changelog.md ]]; then
-              cat /tmp/hyperclix-ci/changelog.md
+            if [ -s "$notes" ]; then
+              cat "$notes"
             else
               echo "_Upstream provided no release notes._"
             fi
@@ -250,9 +159,16 @@ jobs:
             echo "Merging this PR publishes both packages to the AUR."
           } >"$body"
 
-          gh pr create \
-            --repo "$GITHUB_REPOSITORY" \
-            --base main \
-            --head "$branch" \
-            --title "hyperclix ${{ needs.check.outputs.version }}-${{ needs.check.outputs.rel }}" \
-            --body-file "$body"
+          pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" \
+            --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr_number" ]; then
+            gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" \
+              --title "hyperclix $VERSION-$REL" --body-file "$body"
+          else
+            gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --head "$BRANCH" \
+              --title "hyperclix $VERSION-$REL" \
+              --body-file "$body"
+          fi
